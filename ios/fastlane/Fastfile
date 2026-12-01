@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require "json"
 require "fileutils"
+require "open3"
 default_platform(:ios)
 IOS_ROOT = File.expand_path("..", __dir__)
 
@@ -87,17 +88,27 @@ platform :ios do
   end
 
   desc "Obtain this app's App Store profile for the existing distribution certificate"
-  lane :store_profile do
+  lane :store_profile do |options|
     require "spaceship"
     require "openssl"
     require "base64"
-    Spaceship::ConnectAPI.login(ENV.fetch("FASTLANE_USER"), nil, portal_team_id: "FZ35ZF3CZV")
-    cert = Spaceship::ConnectAPI::Certificate.all(filter: {certificateType: "DISTRIBUTION,IOS_DISTRIBUTION"}).find do |item|
-      OpenSSL::Digest::SHA1.hexdigest(Base64.decode64(item.certificate_content)).upcase == "DEBA19E7B63B61A69D4D00D3165199B0619D1E2F"
+    api_key_path = options[:api_key_path] || ENV["APP_STORE_CONNECT_API_KEY_PATH"]
+    if api_key_path
+      Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.from_json_file(api_key_path)
+    else
+      Spaceship::ConnectAPI.login(ENV.fetch("FASTLANE_USER"), nil, portal_team_id: "FZ35ZF3CZV")
     end
-    UI.user_error!("Existing distribution certificate was not found; do not create or revoke identities") unless cert
+    identities, result = Open3.capture2("security", "find-identity", "-v", "-p", "codesigning")
+    UI.user_error!("Could not read local code signing identities") unless result.success?
+    certificates = Spaceship::ConnectAPI::Certificate.all(filter: {certificateType: "DISTRIBUTION,IOS_DISTRIBUTION"})
+    cert = certificates.sort_by { |item| item.expiration_date.to_s }.reverse.find do |item|
+      x509 = OpenSSL::X509::Certificate.new(Base64.strict_decode64(item.certificate_content))
+      x509.not_after > Time.now && identities.include?(OpenSSL::Digest::SHA1.hexdigest(x509.to_der).upcase)
+    end
+    UI.user_error!("An existing Apple Distribution certificate and its private key must be available in Keychain") unless cert
     get_provisioning_profile(app_identifier: "dev.ryuya.speakerhop", team_id: "FZ35ZF3CZV",
       cert_id: cert.id, provisioning_name: "SpeakerHop App Store",
+      api_key_path: api_key_path, ignore_profiles_with_different_name: true,
       output_path: File.join(IOS_ROOT, "profiles"), filename: "SpeakerHop-AppStore.mobileprovision")
   end
 
